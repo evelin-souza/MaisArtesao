@@ -40,6 +40,6 @@ export class CriarUsuarioDto {
 
   @IsEnum(TipoUsuario)
   @IsNotEmpty()
-  @ApiProperty({ description: "Tipo de perfil. Nesta rota, somente CLIENTE é permitido.", enum: TipoUsuario, example: TipoUsuario.CLIENTE })
+  @ApiProperty({ description: "Tipo de perfil.", enum: TipoUsuario, example: TipoUsuario.CLIENTE })
   tipo_usuario: TipoUsuario;
 }
