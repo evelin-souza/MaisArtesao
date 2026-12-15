@@ -2,6 +2,7 @@ import { jest, describe, it, expect, beforeEach } from '@jest/globals';
 import {
   BadRequestException,
   ForbiddenException,
+  NotFoundException,
 } from '@nestjs/common';
 import type { DataSource, Repository } from 'typeorm';
 import type { VendasService as VendasServiceType } from './vendas.service';
@@ -9,12 +10,16 @@ import type { Venda } from './venda.entity';
 import type { Usuario } from '../usuarios/usuario.entity';
 import { FormaPagamento } from '../pagamentos/enums/forma-pagamento.enum';
 import { StatusPagamento } from '../pagamentos/enums/status-pagamento.enum';
+import { TipoMovimentacao } from '../movimentacao-estoque/enums/tipo-movimentacao.enum';
 
 const mockProdutosRepo = {
   createQueryBuilder: jest.fn(),
   save: jest.fn(),
 };
-const mockArtesoesRepo = { findOne: jest.fn() };
+const mockArtesoesRepo = {
+  findOne: jest.fn(),
+  find: jest.fn(),
+};
 const mockClientesRepo = {
   findOne: jest.fn(),
   create: jest.fn(),
@@ -24,7 +29,11 @@ const mockVendasRepo = { create: jest.fn(), save: jest.fn() };
 const mockItensRepo = { create: jest.fn(), save: jest.fn() };
 const mockUsuariosRepo = { findOne: jest.fn() };
 const mockPagamentosRepo = { create: jest.fn(), save: jest.fn() };
-const mockMovimentacoesRepo = { create: jest.fn(), save: jest.fn() };
+const mockMovimentacoesRepo = {
+  create: jest.fn(),
+  save: jest.fn(),
+  createQueryBuilder: jest.fn(),
+};
 
 const managerMock = {
   getRepository: jest.fn((entity: { name?: string }) => {
@@ -53,6 +62,11 @@ const managerMock = {
 
 const mockDataSource = {
   transaction: jest.fn(),
+  getRepository: jest.fn((entity: { name?: string }) => {
+    if (entity?.name === 'MovimentacaoEstoque') return mockMovimentacoesRepo;
+    if (entity?.name === 'Artesao') return mockArtesoesRepo;
+    return {};
+  }),
 };
 
 jest.unstable_mockModule('../usuarios/usuario.entity', () => ({
@@ -95,12 +109,26 @@ describe('VendasService', () => {
     innerJoin: jest.Mock;
     leftJoinAndSelect: jest.Mock;
     where: jest.Mock;
+     andWhere: jest.Mock;
     distinct: jest.Mock;
     orderBy: jest.Mock;
     getMany: jest.Mock;
   };
+  let queryBuilderRelatorioVendas: {
+    leftJoinAndSelect: jest.Mock;
+    where: jest.Mock;
+    andWhere: jest.Mock;
+    orderBy: jest.Mock;
+    getMany: jest.Mock;
+  };
+  let queryBuilderRelatorioMov: {
+    leftJoinAndSelect: jest.Mock;
+    andWhere: jest.Mock;
+    orderBy: jest.Mock;
+    getMany: jest.Mock;
+  };
 
-  const criarQueryBuilderMock = (produtoRetorno: unknown) => ({
+  const criarQueryBuilderProduto = (produtoRetorno: unknown) => ({
     leftJoinAndSelect: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
     setLock: jest.fn().mockReturnThis(),
@@ -115,15 +143,39 @@ describe('VendasService', () => {
       innerJoin: jest.fn().mockReturnThis(),
       leftJoinAndSelect: jest.fn().mockReturnThis(),
       where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
       distinct: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      getMany: jest.fn().mockResolvedValue([]),
+    };
+
+    queryBuilderRelatorioVendas = {
+      leftJoinAndSelect: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      getMany: jest.fn().mockResolvedValue([]),
+    };
+
+    queryBuilderRelatorioMov = {
+      leftJoinAndSelect: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
       orderBy: jest.fn().mockReturnThis(),
       getMany: jest.fn().mockResolvedValue([]),
     };
 
     vendasRepository = {
       find: jest.fn(),
-      createQueryBuilder: jest.fn(() => queryBuilderArtesao),
+      createQueryBuilder: jest.fn((alias: string) => {
+        if (alias === 'venda') return queryBuilderArtesao;
+        return queryBuilderRelatorioVendas;
+      }),
     };
+
+    mockMovimentacoesRepo.createQueryBuilder.mockReturnValue(
+      queryBuilderRelatorioMov,
+    );
+    mockArtesoesRepo.find.mockResolvedValue([]);
 
     mockProdutosRepo.save.mockImplementation((p) => Promise.resolve(p));
     mockClientesRepo.create.mockImplementation((d) => d);
@@ -163,14 +215,14 @@ describe('VendasService', () => {
     );
   });
 
-  it('deve registrar venda pela vitrine e atualizar estoque', async () => {
+  it('deve registrar venda pela vitrine, calcular comissão de 15% e atualizar estoque', async () => {
     mockClientesRepo.findOne.mockResolvedValue({
       idCliente: 7,
       idUsuario: 2,
       usuario: { id_usuario: 2, ativo: true },
     });
     mockProdutosRepo.createQueryBuilder.mockReturnValue(
-      criarQueryBuilderMock({
+      criarQueryBuilderProduto({
         id_produto: 5,
         nome: 'Cerâmica Pintada',
         preco: '50.00',
@@ -195,7 +247,15 @@ describe('VendasService', () => {
     expect(resultado.mensagem).toBe('Venda registrada com sucesso.');
     expect(resultado.venda.origem).toBe('VITRINE');
     expect(resultado.venda.valor_total).toBe('100.00');
+    expect(resultado.venda.itens[0].valor_comissao).toBe('15.00');
+    expect(resultado.venda.itens[0].valor_repasse).toBe('85.00');
     expect(resultado.estoque_atualizado[0].quantidade_estoque).toBe(8);
+    expect(mockMovimentacoesRepo.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tipoMovimentacao: TipoMovimentacao.SAIDA,
+        quantidade: 2,
+      }),
+    );
   });
 
   it('deve registrar venda presencial pelo artesão proprietário do produto', async () => {
@@ -204,7 +264,7 @@ describe('VendasService', () => {
       usuario: { id_usuario: 9, ativo: true },
     });
     mockProdutosRepo.createQueryBuilder.mockReturnValue(
-      criarQueryBuilderMock({
+      criarQueryBuilderProduto({
         id_produto: 5,
         nome: 'Cerâmica Pintada',
         preco: '50.00',
@@ -228,6 +288,28 @@ describe('VendasService', () => {
     expect(resultado.estoque_atualizado[0].quantidade_estoque).toBe(5);
   });
 
+  it('deve bloquear venda sem itens ou com produto duplicado', async () => {
+    await expect(
+      service.criarPelaVitrine(
+        { itens: [], forma_pagamento: FormaPagamento.PIX },
+        { id_usuario: 2, email: 'cliente@teste.com', tipo_usuario: 'CLIENTE' },
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.criarPelaVitrine(
+        {
+          itens: [
+            { id_produto: 5, quantidade: 1 },
+            { id_produto: 5, quantidade: 2 },
+          ],
+          forma_pagamento: FormaPagamento.PIX,
+        },
+        { id_usuario: 2, email: 'cliente@teste.com', tipo_usuario: 'CLIENTE' },
+      ),
+    ).rejects.toThrow(BadRequestException);
+  });
+
   it('deve bloquear venda quando estoque for insuficiente', async () => {
     mockClientesRepo.findOne.mockResolvedValue({
       idCliente: 7,
@@ -235,7 +317,7 @@ describe('VendasService', () => {
       usuario: { id_usuario: 2, ativo: true },
     });
     mockProdutosRepo.createQueryBuilder.mockReturnValue(
-      criarQueryBuilderMock({
+      criarQueryBuilderProduto({
         id_produto: 5,
         nome: 'Rede de Algodão',
         preco: '120.00',
@@ -260,13 +342,55 @@ describe('VendasService', () => {
     ).rejects.toThrow(BadRequestException);
   });
 
+  it('deve bloquear venda de produto inexistente ou inativo', async () => {
+    mockClientesRepo.findOne.mockResolvedValue({
+      idCliente: 7,
+      idUsuario: 2,
+      usuario: { id_usuario: 2, ativo: true },
+    });
+    mockProdutosRepo.createQueryBuilder.mockReturnValueOnce(
+      criarQueryBuilderProduto(null),
+    );
+
+    await expect(
+      service.criarPelaVitrine(
+        {
+          itens: [{ id_produto: 99, quantidade: 1 }],
+          forma_pagamento: FormaPagamento.PIX,
+        },
+        { id_usuario: 2, email: 'cliente@teste.com', tipo_usuario: 'CLIENTE' },
+      ),
+    ).rejects.toThrow(NotFoundException);
+
+    mockProdutosRepo.createQueryBuilder.mockReturnValueOnce(
+      criarQueryBuilderProduto({
+        id_produto: 5,
+        nome: 'Peça Inativa',
+        preco: '40.00',
+        quantidade_estoque: 5,
+        status: 'inativo',
+        artesao: { id_usuario: 9, ativo: true },
+      }),
+    );
+
+    await expect(
+      service.criarPelaVitrine(
+        {
+          itens: [{ id_produto: 5, quantidade: 1 }],
+          forma_pagamento: FormaPagamento.PIX,
+        },
+        { id_usuario: 2, email: 'cliente@teste.com', tipo_usuario: 'CLIENTE' },
+      ),
+    ).rejects.toThrow(BadRequestException);
+  });
+
   it('deve bloquear venda presencial de produto que pertence a outro artesão', async () => {
     mockArtesoesRepo.findOne.mockResolvedValue({
       id_artesao: 3,
       usuario: { id_usuario: 9, ativo: true },
     });
     mockProdutosRepo.createQueryBuilder.mockReturnValue(
-      criarQueryBuilderMock({
+      criarQueryBuilderProduto({
         id_produto: 8,
         nome: 'Bordado',
         preco: '30.00',
@@ -301,5 +425,24 @@ describe('VendasService', () => {
     expect(listaArtesao).toEqual(vendasArtesao);
     expect(vendasRepository.find).toHaveBeenCalledTimes(1);
     expect(vendasRepository.createQueryBuilder).toHaveBeenCalledWith('venda');
+  });
+
+  it('deve validar datas inválidas e gerar relatório administrativo', async () => {
+    await expect(
+      service.gerarRelatorioAdmin('2026-13-01', '2026-12-10'),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.gerarRelatorioAdmin('2026-12-15', '2026-12-10'),
+    ).rejects.toThrow(BadRequestException);
+
+    const relatorio = await service.gerarRelatorioAdmin(
+      '2026-12-01',
+      '2026-12-10',
+    );
+    expect(relatorio.resumo.quantidadeVendas).toBe(0);
+    expect(relatorio.resumo.faturamentoBruto).toBe(0);
+    expect(relatorio.periodo.dataInicio).toBe('2026-12-01');
+    expect(relatorio.periodo.dataFim).toBe('2026-12-10');
   });
 });
